@@ -1,0 +1,17 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Generated datasets and model checkpoints
+data/
+checkpoints/
+checkpoints_quick/
+checkpoints_scaled/
+*.pt
+
+# Temporary test outputs and logs
+results_quick/
+*.log
+.DS_Store
