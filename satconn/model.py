@@ -1,5 +1,6 @@
 """Permutation-equivariant Bidirectional Edge-Biased Graph Transformer and b-matching policy."""
 
+import math
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -7,14 +8,193 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from satconn.config import ModelConfig
 
 
-class EdgeBiasedTransformerBlock(nn.Module):
-    """Pre-LN bidirectional multi-head attention with learned edge bias and symmetric edge updates."""
+class HybridPeriodicNodeEncoder(nn.Module):
+    """Hybrid Learnable Fourier (3D kinematics) + Periodic (PLR physics scalars) node encoder."""
 
-    def __init__(self, d_model: int, d_edge: int, n_heads: int, dropout: float = 0.1):
+    def __init__(
+        self,
+        node_feat_dim: int,
+        d_model: int,
+        k_scalar: int = 8,
+        k_spatial: int = 16,
+        sigma: float = 0.5,
+    ):
+        super().__init__()
+        # Spatial dims [0:6] = 3D ECEF pos + vel; scalar physics [6, 8, 9] (+ [10] deg_util for QCritic)
+        self.spatial_dim = min(6, node_feat_dim)
+        scalar_idx = [i for i in (6, 8, 9) if i < node_feat_dim] + list(
+            range(10, node_feat_dim)
+        )
+        self.scalar_idx = tuple(scalar_idx)
+
+        self.spatial_freqs = nn.Parameter(torch.randn(self.spatial_dim, k_spatial) * sigma)
+        self.scalar_freqs = nn.Parameter(
+            torch.randn(max(len(self.scalar_idx), 1), k_scalar) * sigma
+        )
+
+        total_dim = (
+            node_feat_dim
+            + 2 * k_spatial
+            + (len(self.scalar_idx) * 2 * k_scalar if self.scalar_idx else 0)
+        )
+        self.proj = nn.Sequential(
+            nn.Linear(total_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Linear(d_model, d_model),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        parts = [x]
+        spatial_ang = (2.0 * math.pi) * torch.matmul(x[..., : self.spatial_dim], self.spatial_freqs)
+        parts.extend([torch.sin(spatial_ang), torch.cos(spatial_ang)])
+        if self.scalar_idx:
+            xs = x[..., self.scalar_idx]  # (B, N, S)
+            sc_ang = (2.0 * math.pi) * (xs.unsqueeze(-1) * self.scalar_freqs)  # (B, N, S, K)
+            b_shape = sc_ang.shape[:-2]
+            sc_feat = torch.cat([torch.sin(sc_ang), torch.cos(sc_ang)], dim=-1).reshape(*b_shape, -1)
+            parts.append(sc_feat)
+        return self.proj(torch.cat(parts, dim=-1))
+
+
+class HybridPeriodicEdgeEncoder(nn.Module):
+    """Per-scalar Periodic (PLR) edge encoder masked by feasibility so masked pairs stay zero."""
+
+    def __init__(
+        self,
+        edge_feat_dim: int,
+        d_edge: int,
+        k_scalar: int = 8,
+        sigma: float = 0.5,
+    ):
+        super().__init__()
+        # Continuous edge scalars: [1=dist, 2=prop_ms, 3=raw_cap, 4=eff_cap, 5=rem_vis]
+        # Binary flags [0=mask, 6=was_active, 7:10=link_type, (10=sym_act)] remain raw
+        self.scalar_idx = tuple(i for i in (1, 2, 3, 4, 5) if i < edge_feat_dim)
+        self.scalar_freqs = nn.Parameter(
+            torch.randn(max(len(self.scalar_idx), 1), k_scalar) * sigma
+        )
+        total_dim = edge_feat_dim + len(self.scalar_idx) * 2 * k_scalar
+        self.proj = nn.Sequential(
+            nn.Linear(total_dim, d_edge),
+            nn.LayerNorm(d_edge),
+            nn.GELU(),
+            nn.Linear(d_edge, d_edge),
+        )
+
+    def forward(self, e: torch.Tensor) -> torch.Tensor:
+        if not self.scalar_idx:
+            return self.proj(e)
+        mask = e[..., 0:1]
+        es = e[..., self.scalar_idx]
+        ang = (2.0 * math.pi) * (es.unsqueeze(-1) * self.scalar_freqs)
+        b_shape = ang.shape[:-2]
+        per_feat = torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1).reshape(*b_shape, -1)
+        per_feat = per_feat * mask
+        return self.proj(torch.cat([e, per_feat], dim=-1))
+
+
+def _build_node_encoder(node_feat_dim: int, d_model: int, cfg: ModelConfig) -> nn.Module:
+    if cfg.feature_encoding == "plr_lff":
+        return HybridPeriodicNodeEncoder(
+            node_feat_dim=node_feat_dim,
+            d_model=d_model,
+            k_scalar=cfg.fourier_k_scalar,
+            k_spatial=cfg.fourier_k_spatial,
+            sigma=cfg.fourier_sigma,
+        )
+    if cfg.feature_encoding == "raw":
+        return nn.Sequential(
+            nn.Linear(node_feat_dim, d_model),
+            nn.GELU(),
+            nn.Linear(d_model, d_model),
+        )
+    raise ValueError(f"Unknown feature_encoding: {cfg.feature_encoding}")
+
+
+def _build_edge_encoder(edge_feat_dim: int, d_edge: int, cfg: ModelConfig) -> nn.Module:
+    if cfg.feature_encoding == "plr_lff":
+        return HybridPeriodicEdgeEncoder(
+            edge_feat_dim=edge_feat_dim,
+            d_edge=d_edge,
+            k_scalar=max(4, min(cfg.fourier_k_scalar, 8)),
+            sigma=cfg.fourier_sigma,
+        )
+    if cfg.feature_encoding == "raw":
+        return nn.Sequential(
+            nn.Linear(edge_feat_dim, d_edge),
+            nn.GELU(),
+            nn.Linear(d_edge, d_edge),
+        )
+    raise ValueError(f"Unknown feature_encoding: {cfg.feature_encoding}")
+
+
+class NDContinuousRoPE(nn.Module):
+    """Continuous nD Mixed-Frequency Rotary Position Embedding (RoPE-Mixed) on (Q, K)."""
+
+    def __init__(
+        self,
+        n_heads: int,
+        d_head: int,
+        coord_dim: int = 6,
+        base: float = 10.0,
+        scale: float = 2.0,
+    ):
+        super().__init__()
+        if d_head % 2 != 0:
+            raise ValueError(f"d_head ({d_head}) must be even for NDContinuousRoPE")
+        self.n_heads = n_heads
+        self.d_pairs = d_head // 2
+        self.coord_dim = coord_dim
+
+        freqs_init = torch.zeros(n_heads, self.d_pairs, coord_dim)
+        n_bands = max(1, (self.d_pairs + coord_dim - 1) // coord_dim)
+        for m in range(self.d_pairs):
+            axis = m % coord_dim
+            band = float(m // coord_dim)
+            omega = (2.0 * math.pi * scale) / (base ** (band / max(n_bands, 1)))
+            freqs_init[:, m, axis] = omega
+        freqs_init = freqs_init + 0.05 * torch.randn_like(freqs_init)
+        self.freqs = nn.Parameter(freqs_init)
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, coords: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rotate (B, H, N, d_head) tensors q and k using continuous node coords (B, N, C)."""
+        c = coords[..., : self.coord_dim]
+        angles = torch.einsum("bnc,hpc->bhnp", c, self.freqs)
+        cos_a = torch.cos(angles)
+        sin_a = torch.sin(angles)
+
+        def _rotate(t: torch.Tensor) -> torch.Tensor:
+            t_even = t[..., 0::2]
+            t_odd = t[..., 1::2]
+            out = torch.empty_like(t)
+            out[..., 0::2] = t_even * cos_a - t_odd * sin_a
+            out[..., 1::2] = t_even * sin_a + t_odd * cos_a
+            return out
+
+        return _rotate(q), _rotate(k)
+
+
+class EdgeBiasedTransformerBlock(nn.Module):
+    """Pre-LN bidirectional multi-head attention with learned edge bias, optional nD RoPE, and symmetric edge updates."""
+
+    def __init__(
+        self,
+        d_model: int,
+        d_edge: int,
+        n_heads: int,
+        dropout: float = 0.1,
+        use_rope: bool = False,
+        rope_coord_dim: int = 6,
+        rope_base: float = 10.0,
+    ):
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
@@ -25,6 +205,11 @@ class EdgeBiasedTransformerBlock(nn.Module):
 
         self.norm1 = nn.LayerNorm(d_model)
         self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.rope: Optional[NDContinuousRoPE] = (
+            NDContinuousRoPE(n_heads, self.d_head, coord_dim=rope_coord_dim, base=rope_base)
+            if use_rope
+            else None
+        )
         self.edge_bias = nn.Linear(d_edge, n_heads)
         self.out_proj = nn.Linear(d_model, d_model)
         self.drop = nn.Dropout(dropout)
@@ -46,12 +231,15 @@ class EdgeBiasedTransformerBlock(nn.Module):
             nn.Linear(d_edge * 2, d_edge),
         )
 
-    def forward(self, h: torch.Tensor, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, h: torch.Tensor, z: torch.Tensor, coords: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Forward pass.
 
         Args:
             h: Node tokens (B, N, d_model)
             z: Symmetric edge features (B, N, N, d_edge)
+            coords: Optional continuous coordinates (B, N, C) for nD RoPE
         """
         bsz, n, _ = h.shape
         x = self.norm1(h)
@@ -60,6 +248,9 @@ class EdgeBiasedTransformerBlock(nn.Module):
         q = q.transpose(1, 2)  # (B, H, N, D_h)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
+
+        if self.rope is not None and coords is not None:
+            q, k = self.rope(q, k, coords)
 
         logits = torch.matmul(q, k.transpose(-2, -1)) / (self.d_head ** 0.5)
         bias = self.edge_bias(z).permute(0, 3, 1, 2)  # (B, H, N, N)
@@ -93,16 +284,8 @@ class SatelliteGraphTransformer(nn.Module):
         self.cfg = cfg
 
         self.node_type_emb = nn.Embedding(num_node_types, cfg.d_model)
-        self.node_proj = nn.Sequential(
-            nn.Linear(node_feat_dim, cfg.d_model),
-            nn.GELU(),
-            nn.Linear(cfg.d_model, cfg.d_model),
-        )
-        self.edge_proj = nn.Sequential(
-            nn.Linear(edge_feat_dim, cfg.d_edge),
-            nn.GELU(),
-            nn.Linear(cfg.d_edge, cfg.d_edge),
-        )
+        self.node_proj = _build_node_encoder(node_feat_dim, cfg.d_model, cfg)
+        self.edge_proj = _build_edge_encoder(edge_feat_dim, cfg.d_edge, cfg)
 
         self.blocks = nn.ModuleList(
             [
@@ -111,6 +294,9 @@ class SatelliteGraphTransformer(nn.Module):
                     d_edge=cfg.d_edge,
                     n_heads=cfg.n_heads,
                     dropout=cfg.dropout,
+                    use_rope=cfg.use_rope,
+                    rope_coord_dim=cfg.rope_coord_dim,
+                    rope_base=cfg.rope_base,
                 )
                 for _ in range(cfg.n_layers)
             ]
@@ -120,6 +306,11 @@ class SatelliteGraphTransformer(nn.Module):
         # Pairwise connection scoring head
         self.q_out = nn.Linear(cfg.d_model, cfg.d_model)
         self.k_out = nn.Linear(cfg.d_model, cfg.d_model)
+        self.out_rope: Optional[NDContinuousRoPE] = (
+            NDContinuousRoPE(1, cfg.d_model, coord_dim=cfg.rope_coord_dim, base=cfg.rope_base)
+            if cfg.use_rope
+            else None
+        )
         self.edge_score_head = nn.Sequential(
             nn.Linear(cfg.d_edge, cfg.d_edge),
             nn.GELU(),
@@ -133,6 +324,33 @@ class SatelliteGraphTransformer(nn.Module):
             nn.GELU(),
             nn.Linear(cfg.d_model, 1),
         )
+
+    def encode_backbone(
+        self,
+        node_types: torch.Tensor,
+        node_features: torch.Tensor,
+        edge_features: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Encode node & edge representations through all Transformer blocks (with optional nD RoPE)."""
+        z = self.edge_proj(edge_features)
+        z = 0.5 * (z + z.transpose(1, 2))
+        h = self.node_type_emb(node_types) + self.node_proj(node_features)
+        coords = node_features[..., : self.cfg.rope_coord_dim] if self.cfg.use_rope else None
+
+        use_ckpt = (
+            self.cfg.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and (h.requires_grad or z.requires_grad)
+        )
+        for block in self.blocks:
+            if use_ckpt:
+                h, z = grad_checkpoint(block, h, z, coords, use_reentrant=False)
+            else:
+                h, z = block(h, z, coords)
+
+        h = self.final_norm(h)
+        return h, z, coords
 
     def forward(
         self,
@@ -155,18 +373,13 @@ class SatelliteGraphTransformer(nn.Module):
             masked_scores: (B, N, N) logits with infeasible entries set to -1e9
             values: (B,) state value predictions
         """
-        # Symmetrize incoming edge features defensively to guarantee exact symmetry
-        z = self.edge_proj(edge_features)
-        z = 0.5 * (z + z.transpose(1, 2))
-        h = self.node_type_emb(node_types) + self.node_proj(node_features)
-
-        for block in self.blocks:
-            h, z = block(h, z)
-
-        h = self.final_norm(h)
+        h, z, coords = self.encode_backbone(node_types, node_features, edge_features)
 
         q = self.q_out(h)
         k = self.k_out(h)
+        if self.out_rope is not None and coords is not None:
+            q_rot, k_rot = self.out_rope(q.unsqueeze(1), k.unsqueeze(1), coords)
+            q, k = q_rot.squeeze(1), k_rot.squeeze(1)
         attn_score = torch.matmul(q, k.transpose(-2, -1)) / (self.cfg.d_model ** 0.5)
         edge_bias = self.edge_score_head(z).squeeze(-1)
         raw_scores = attn_score + edge_bias
@@ -203,6 +416,7 @@ class SatelliteGraphTransformer(nn.Module):
         mask_2d: torch.Tensor,
         max_ports: torch.Tensor,
         deterministic: bool = False,
+        temperature: float = 1.0,
     ) -> Tuple[np.ndarray, List[int], torch.Tensor, torch.Tensor]:
         """Sequentially sample a valid b-matching on CPU and compute exact vectorized log_prob/entropy."""
         n = sym_scores_2d.shape[0]
@@ -214,11 +428,12 @@ class SatelliteGraphTransformer(nn.Module):
             zero = sym_scores_2d.sum() * 0.0
             return adj, [0], zero, zero
 
+        inv_temp = 1.0 / max(float(temperature), 1e-4)
         iu_np = iu.detach().cpu().numpy()
         ju_np = ju.detach().cpu().numpy()
         caps_np = max_ports.detach().cpu().numpy().astype(np.int64)
-        edge_logits_cpu = sym_scores_2d[iu, ju].detach().cpu()
-        stop_cpu = self.stop_logit.detach().cpu().view(1)
+        edge_logits_cpu = sym_scores_2d[iu, ju].detach().cpu() * inv_temp
+        stop_cpu = self.stop_logit.detach().cpu().view(1) * inv_temp
         all_logits_cpu = torch.cat([edge_logits_cpu, stop_cpu], dim=0)
 
         deg = np.zeros(n, dtype=np.int64)
@@ -250,7 +465,7 @@ class SatelliteGraphTransformer(nn.Module):
             adj[v, u] = 1.0
 
         total_log_prob, total_entropy = self.evaluate_b_matching_action(
-            sym_scores_2d, mask_2d, max_ports, action_seq
+            sym_scores_2d, mask_2d, max_ports, action_seq, temperature=temperature
         )
         return adj, action_seq, total_log_prob, total_entropy
 
@@ -260,6 +475,7 @@ class SatelliteGraphTransformer(nn.Module):
         mask_2d: torch.Tensor,
         max_ports: torch.Tensor,
         action_seq: List[int],
+        temperature: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Vectorized exact log_prob and entropy evaluation of a recorded b-matching action_seq."""
         device = sym_scores_2d.device
@@ -301,8 +517,9 @@ class SatelliteGraphTransformer(nn.Module):
         step_masks_t = torch.from_numpy(np.stack(step_masks_list)).to(device=device, dtype=torch.bool)
         acts_t = torch.tensor(valid_acts, dtype=torch.long, device=device)
 
-        edge_logits = sym_scores_2d[iu, ju]
-        all_logits = torch.cat([edge_logits, self.stop_logit.view(1)], dim=0)  # (E+1,)
+        inv_temp = 1.0 / max(float(temperature), 1e-4)
+        edge_logits = sym_scores_2d[iu, ju] * inv_temp
+        all_logits = torch.cat([edge_logits, self.stop_logit.view(1) * inv_temp], dim=0)  # (E+1,)
         masked_all = all_logits.unsqueeze(0).masked_fill(~step_masks_t, -1e9)  # (T_act, E+1)
 
         log_probs_all = F.log_softmax(masked_all, dim=-1)
@@ -325,23 +542,16 @@ class GraphQCritic(nn.Module):
         num_node_types: int = 3,
     ):
         super().__init__()
+        self.cfg = cfg
         d_model = cfg.q_d_model if cfg.q_d_model is not None else min(cfg.d_model, 96)
         d_edge = cfg.d_edge
         n_layers = cfg.q_n_layers if cfg.q_n_layers is not None else min(cfg.n_layers, 3)
 
         self.node_type_emb = nn.Embedding(num_node_types, d_model)
         # +1 continuous feature: candidate degree utilization deg_i / max_ports_i
-        self.node_proj = nn.Sequential(
-            nn.Linear(node_feat_dim + 1, d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-        )
+        self.node_proj = _build_node_encoder(node_feat_dim + 1, d_model, cfg)
         # +1 edge feature: binary candidate selection action_adj[i, j]
-        self.edge_proj = nn.Sequential(
-            nn.Linear(edge_feat_dim + 1, d_edge),
-            nn.GELU(),
-            nn.Linear(d_edge, d_edge),
-        )
+        self.edge_proj = _build_edge_encoder(edge_feat_dim + 1, d_edge, cfg)
 
         self.blocks = nn.ModuleList(
             [
@@ -350,6 +560,9 @@ class GraphQCritic(nn.Module):
                     d_edge=d_edge,
                     n_heads=cfg.n_heads,
                     dropout=cfg.dropout,
+                    use_rope=cfg.use_rope,
+                    rope_coord_dim=cfg.rope_coord_dim,
+                    rope_base=cfg.rope_base,
                 )
                 for _ in range(n_layers)
             ]
@@ -386,9 +599,19 @@ class GraphQCritic(nn.Module):
         z = self.edge_proj(ef_in)
         z = 0.5 * (z + z.transpose(1, 2))
         h = self.node_type_emb(node_types) + self.node_proj(nf_in)
+        coords = node_features[..., : self.cfg.rope_coord_dim] if self.cfg.use_rope else None
 
+        use_ckpt = (
+            self.cfg.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and (h.requires_grad or z.requires_grad)
+        )
         for block in self.blocks:
-            h, z = block(h, z)
+            if use_ckpt:
+                h, z = grad_checkpoint(block, h, z, coords, use_reentrant=False)
+            else:
+                h, z = block(h, z, coords)
 
         h = self.final_norm(h)
         mean_pool = h.mean(dim=1)

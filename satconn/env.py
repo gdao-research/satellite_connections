@@ -445,16 +445,32 @@ class SatelliteNetworkEnv:
         p = self._compute_step_physics()
         return self._build_obs_from_state(p, self.queues_gb, self.prev_adj)
 
-    def evaluate_candidate_action(
-        self, adj: np.ndarray
-    ) -> Tuple[float, Dict[str, np.ndarray]]:
-        """Evaluate a candidate action without mutating environment state.
+    def clone_state(self) -> dict:
+        """Return a lightweight snapshot of the simulator's mutable step state."""
+        return {
+            "t": int(self.t),
+            "queues_gb": self.queues_gb.copy(),
+            "prev_adj": self.prev_adj.copy(),
+        }
 
-        Uses deterministic expected traffic arrivals to compute immediate reward
-        and a preview of next_obs (t + 1) for 1-step Bellman Q-target estimation.
-        """
+    def restore_state(self, state: dict) -> None:
+        """Restore simulator step state from a snapshot created by clone_state()."""
+        self.t = int(state["t"])
+        self.queues_gb = state["queues_gb"].copy()
+        self.prev_adj = state["prev_adj"].copy()
+        self._cached_step = -1
+        self._cached_physics = None
+
+    def _simulate_expected_step(
+        self, adj: np.ndarray, strict: bool = False
+    ) -> Tuple[float, np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+        """Simulate one slot with deterministic expected arrivals without mutating env state."""
         p = self._compute_step_physics()
         mask = p["mask"]
+        if strict:
+            violations, violation_detail = count_constraint_violations(adj, mask, self.max_ports)
+            if violations > 0:
+                raise ValueError(f"Invalid adjacency matrix: {violation_detail}")
         binary_adj = ((adj > 0.5) & (adj.T > 0.5) & mask).astype(np.float32)
         np.fill_diagonal(binary_adj, 0.0)
 
@@ -494,7 +510,33 @@ class SatelliteNetworkEnv:
 
         next_p = self._compute_physics_at(1, binary_adj)
         next_obs = self._build_obs_from_state(next_p, preview_queues, binary_adj)
-        return float(reward), next_obs
+        return float(reward), preview_queues, binary_adj, next_obs
+
+    def evaluate_candidate_action(
+        self, adj: np.ndarray
+    ) -> Tuple[float, Dict[str, np.ndarray]]:
+        """Evaluate a candidate action without mutating environment state.
+
+        Uses deterministic expected traffic arrivals to compute immediate reward
+        and a preview of next_obs (t + 1) for 1-step Bellman Q-target estimation.
+        """
+        reward, _, _, next_obs = self._simulate_expected_step(adj, strict=False)
+        return reward, next_obs
+
+    def step_expected(
+        self, adj: np.ndarray, strict: bool = False
+    ) -> Tuple[Dict[str, np.ndarray], float, bool]:
+        """Advance the environment deterministically using expected traffic arrivals."""
+        reward, preview_queues, binary_adj, next_obs = self._simulate_expected_step(
+            adj, strict=strict
+        )
+        self.queues_gb = preview_queues
+        self.prev_adj = binary_adj
+        self.t += 1
+        self._cached_step = -1
+        self._cached_physics = None
+        done = self.t >= self.cfg.episode_steps
+        return next_obs, float(reward), done
 
     def _route_flows(
         self,
