@@ -1,5 +1,6 @@
-"""Export held-out test episode (seed=9000) kinematics and 3-policy rollouts for report.html."""
+"""Export held-out test episode (seed=9000) kinematics and policy rollouts for report.html."""
 
+import argparse
 import json
 import os
 
@@ -7,7 +8,14 @@ import numpy as np
 import torch
 
 from satconn.baselines import ExactMILPOracle, GreedyCapacityPolicy
-from satconn.config import scaled_model_config, scaled_sim_config
+from satconn.config import (
+    n256_balanced_sim_config,
+    n256_large_model_config,
+    n256_model_config,
+    n256_sim_config,
+    scaled_model_config,
+    scaled_sim_config,
+)
 from satconn.env import SatelliteNetworkEnv
 from satconn.evaluate import TransformerPolicyWrapper
 from satconn.model import SatelliteGraphTransformer
@@ -20,22 +28,71 @@ def _flat_round(arr: np.ndarray, decimals: int) -> list:
     return [round(float(x), decimals) for x in arr.reshape(-1)]
 
 
-def main() -> None:
-    sim_cfg = scaled_sim_config()
-    model_cfg = scaled_model_config()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
+def _load_actor(model_cfg, ckpt_path: str, device: torch.device) -> SatelliteGraphTransformer:
     model = SatelliteGraphTransformer(model_cfg).to(device)
-    ckpt_path = os.path.join("checkpoints_scaled", "ppo_pretrained_v.pt")
     state = torch.load(ckpt_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
+    return model
 
-    policies = [
-        ("greedy", GreedyCapacityPolicy()),
-        ("ppo", TransformerPolicyWrapper(model, device, "greedy_b_matching", "Transformer-BC+PPO (Pretrained V-Critic)")),
-        ("milp", ExactMILPOracle(sim_cfg, time_limit=0.4)),
-    ]
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Export held-out seed=9000 rollouts for report.html.")
+    parser.add_argument("--scenario", choices=["n128", "n256", "n256_bal"], default="n128")
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if args.scenario == "n128":
+        sim_cfg = scaled_sim_config()
+        model = _load_actor(scaled_model_config(), os.path.join("checkpoints_scaled", "ppo_pretrained_v.pt"), device)
+        policies = [
+            ("greedy", GreedyCapacityPolicy()),
+            ("ppo", TransformerPolicyWrapper(model, device, "greedy_b_matching", "Transformer-BC+PPO (Pretrained V-Critic)")),
+            ("milp", ExactMILPOracle(sim_cfg, time_limit=0.4)),
+        ]
+        out_dir = "results_scaled"
+        out_name = "report_episode_seed9000.json"
+    elif args.scenario == "n256_bal":
+        sim_cfg = n256_balanced_sim_config()
+        bc_model = _load_actor(
+            n256_large_model_config("plr_lff", use_rope=True),
+            os.path.join("checkpoints_n256_bal_large_plr_rope", "bc_with_v.pt"),
+            device,
+        )
+        grpo_model = _load_actor(
+            n256_large_model_config("plr_lff", use_rope=True),
+            os.path.join("checkpoints_n256_bal_large_plr_rope", "grpo_actor.pt"),
+            device,
+        )
+        policies = [
+            ("greedy", GreedyCapacityPolicy()),
+            ("bc", TransformerPolicyWrapper(bc_model, device, "greedy_b_matching", "Transformer-BC Large (PLR+RoPE)")),
+            ("grpo", TransformerPolicyWrapper(grpo_model, device, "greedy_b_matching", "Transformer-BC+GRPO Large (PLR+RoPE)")),
+            ("milp", ExactMILPOracle(sim_cfg, time_limit=0.8)),
+        ]
+        out_dir = "results_n256_bal_large_plr_rope"
+        out_name = "report_episode_n256_bal_seed9000.json"
+    else:
+        sim_cfg = n256_sim_config()
+        raw_model = _load_actor(
+            n256_model_config("raw", use_rope=False),
+            os.path.join("checkpoints_n256_raw", "bc_with_v.pt"),
+            device,
+        )
+        plr_rope_model = _load_actor(
+            n256_model_config("plr_lff", use_rope=True),
+            os.path.join("checkpoints_n256_plr_rope", "bc_with_v.pt"),
+            device,
+        )
+        policies = [
+            ("greedy", GreedyCapacityPolicy()),
+            ("raw", TransformerPolicyWrapper(raw_model, device, "greedy_b_matching", "Transformer (raw)")),
+            ("plr_rope", TransformerPolicyWrapper(plr_rope_model, device, "greedy_b_matching", "Transformer (PLR+LFF + nD-RoPE)")),
+            ("milp", ExactMILPOracle(sim_cfg, time_limit=0.8)),
+        ]
+        out_dir = "results_n256_plr_rope"
+        out_name = "report_episode_n256_seed9000.json"
 
     seed = 9000
     re_km = float(sim_cfg.earth_radius_km)
@@ -109,6 +166,7 @@ def main() -> None:
             if done:
                 break
 
+    gw_labels = GW_LABELS[:n_gnd] if n_gnd <= len(GW_LABELS) else [f"G{i + 1:02d}" for i in range(n_gnd)]
     payload = {
         "seed": seed,
         "n_sats": n_sats,
@@ -117,24 +175,24 @@ def main() -> None:
         "num_planes": sim_cfg.num_planes,
         "sats_per_plane": sim_cfg.sats_per_plane,
         "storm_r_norm": round(sim_cfg.storm_radius_km / re_km, 4),
-        "gw_labels": GW_LABELS[:n_gnd],
+        "gw_labels": gw_labels,
         "gw_pos": gw_pos,
         "frames": frames,
         "policies": rollouts,
     }
 
-    os.makedirs("results_scaled", exist_ok=True)
-    out_path = os.path.join("results_scaled", "report_episode_seed9000.json")
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, out_name)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, separators=(",", ":"))
 
     size_kb = os.path.getsize(out_path) / 1024.0
-    print(f"Saved {out_path} ({size_kb:.1f} KB, {len(frames)} frames)")
+    print(f"Saved {out_path} ({size_kb:.1f} KB, {len(frames)} frames, scenario={args.scenario})")
     for key, steps in rollouts.items():
         mean_gbps = sum(s["gbps"] for s in steps) / len(steps)
         mean_conn = sum(s["conn"] for s in steps) / len(steps)
         total_viol = sum(s["viol"] for s in steps)
-        print(f"  {key:6s}: mean_gbps={mean_gbps:5.2f}, mean_conn={mean_conn:4.1f}/20, viol={total_viol}")
+        print(f"  {key:8s}: mean_gbps={mean_gbps:6.2f}, mean_conn={mean_conn:5.1f}/{sim_cfg.num_mobile}, viol={total_viol}")
 
 
 if __name__ == "__main__":

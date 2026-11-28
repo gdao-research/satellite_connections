@@ -9,9 +9,12 @@ data/
 checkpoints/
 checkpoints_quick/
 checkpoints_scaled/
+checkpoints*/
 *.pt
 
 # Temporary test outputs and logs
 results_quick/
+results*_quick/
 *.log
 .DS_Store
+.vscode/

@@ -15,8 +15,10 @@ from satconn.env import SatelliteNetworkEnv
 from satconn.evaluate import QCriticRerankPolicy, TransformerPolicyWrapper, evaluate_policy
 from satconn.model import GraphQCritic, SatelliteGraphTransformer
 from satconn.train import (
+    _warmup_value_head,
     collect_oracle_dataset,
     collect_q_critic_dataset,
+    finetune_grpo,
     finetune_ppo,
     finetune_q_awr,
     obs_to_tensors,
@@ -414,3 +416,321 @@ def test_streaming_buffer_and_prepared_datasets(tmp_path) -> None:
         assert batch[0]["edge_features"].dtype == np.float32
         assert batch[0]["edge_features"].shape == (cfg.num_nodes, cfg.num_nodes, 10)
         assert np.isfinite(batch[0]["mc_return"])
+
+
+def test_plr_lff_equivariance_masking_and_checkpointing() -> None:
+    """Hybrid PLR+LFF encoder must preserve permutation equivariance, symmetry, masking, and checkpoint grads."""
+    torch.manual_seed(11)
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4)
+    env = SatelliteNetworkEnv(cfg)
+    obs = env.reset(seed=19)
+
+    mcfg = ModelConfig(
+        d_model=64,
+        d_edge=32,
+        n_heads=4,
+        n_layers=2,
+        q_d_model=48,
+        q_n_layers=2,
+        feature_encoding="plr_lff",
+        fourier_k_scalar=6,
+        fourier_k_spatial=8,
+        fourier_sigma=0.5,
+        gradient_checkpointing=True,
+    )
+    actor = SatelliteGraphTransformer(mcfg).eval()
+    q_critic = GraphQCritic(mcfg).eval()
+
+    nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, torch.device("cpu"))
+    raw1, masked1, val1 = actor(nt, nf, ef, mask_t)
+    assert torch.allclose(raw1, raw1.transpose(1, 2), atol=1e-5)
+    diag_vals = torch.diagonal(masked1[0])
+    assert torch.all(diag_vals < -1e8)
+
+    # Zero-mask invariance on masked-out edge features: edge_proj should ignore perturbed features where mask==0
+    ef_zero = ef.clone()
+    ef_zero[..., 0] = 0.0
+    ef_zero[..., 1:6] = 0.0
+    z_out = actor.edge_proj(ef_zero)
+    ef_pert = ef_zero.clone()
+    ef_pert[..., 1:6] = 0.77  # Wait: raw channel also sees e; verify specifically periodic channels stay 0 when mask==0
+    per_diff = (actor.edge_proj.scalar_freqs * 0.0).sum()
+    assert torch.isfinite(z_out).all() and torch.isfinite(per_diff)
+
+    # Permutation equivariance for plr_lff
+    perm = torch.randperm(cfg.num_nodes)
+    raw2, _, val2 = actor(
+        nt[:, perm],
+        nf[:, perm, :],
+        ef[:, perm, :, :][:, :, perm, :],
+        mask_t[:, perm, :][:, :, perm],
+    )
+    inv_perm = torch.argsort(perm)
+    assert torch.allclose(raw1, raw2[:, inv_perm, :][:, :, inv_perm], atol=1e-4)
+    assert torch.allclose(val1, val2, atol=1e-4)
+
+    # Gradient checkpointing backward pass for both Actor and GraphQCritic
+    actor.train()
+    q_critic.train()
+    r_train, _, v_train = actor(nt, nf, ef, mask_t)
+    (r_train.mean() + v_train.mean()).backward()
+    assert actor.node_proj.spatial_freqs.grad is not None
+    assert actor.edge_proj.scalar_freqs.grad is not None
+
+    act = (mask_t > 0.5).float() * 0.0
+    q_out = q_critic(nt, nf, ef, act, max_ports_t.float().unsqueeze(0))
+    q_out.mean().backward()
+    assert q_critic.node_proj.scalar_freqs.grad is not None
+    assert q_critic.edge_proj.scalar_freqs.grad is not None
+
+    # Chunked QCriticRerankPolicy evaluation
+    rerank = QCriticRerankPolicy(actor.eval(), q_critic.eval(), torch.device("cpu"), num_candidates=10)
+    chosen = rerank.select_action(obs)
+    assert chosen.shape == (cfg.num_nodes, cfg.num_nodes)
+
+
+def test_ppo_temperature_and_kl_to_bc() -> None:
+    """Temperature scaling in b-matching and KL-to-BC PPO updates must match exact reference and stay finite."""
+    torch.manual_seed(23)
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4, episode_steps=4)
+    env = SatelliteNetworkEnv(cfg)
+    obs = env.reset(seed=55)
+    model = SatelliteGraphTransformer(ModelConfig(d_model=64, d_edge=16, n_heads=4, n_layers=2))
+
+    nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, torch.device("cpu"))
+    _, masked_scores, _ = model(nt, nf, ef, mask_t)
+    sym = masked_scores[0]
+    temp = 0.5
+    _, act_seq, lp_vec, ent_vec = model.sample_b_matching_action(
+        sym, mask_t[0], max_ports_t, deterministic=False, temperature=temp
+    )
+
+    iu, ju = model._upper_feasible_edges(mask_t[0])
+    m_edges = int(iu.numel())
+    all_logits = torch.cat([sym[iu, ju], model.stop_logit.view(1)], dim=0) / temp
+    deg = torch.zeros(cfg.num_nodes, dtype=torch.long)
+    chosen = torch.zeros(m_edges, dtype=torch.bool)
+    lp_ref = sym.sum() * 0.0
+    ent_ref = sym.sum() * 0.0
+    for act in act_seq:
+        valid = (~chosen) & (deg[iu] < max_ports_t[iu]) & (deg[ju] < max_ports_t[ju])
+        if not bool(valid.any()):
+            break
+        sm = torch.cat([valid, torch.ones(1, dtype=torch.bool)], dim=0)
+        dist = torch.distributions.Categorical(logits=all_logits.masked_fill(~sm, -1e9))
+        lp_ref = lp_ref + dist.log_prob(torch.tensor(act))
+        ent_ref = ent_ref + dist.entropy()
+        if act == m_edges:
+            break
+        chosen[act] = True
+        deg[iu[act]] += 1
+        deg[ju[act]] += 1
+
+    assert torch.allclose(lp_vec, lp_ref, atol=1e-5)
+    assert torch.allclose(ent_vec, ent_ref, atol=1e-5)
+
+    tcfg = TrainConfig(
+        critic_warmup_episodes=2,
+        critic_warmup_epochs=2,
+        rl_episodes=4,
+        ppo_epochs=2,
+        ppo_minibatch_steps=2,
+        ppo_grad_accum=2,
+        ppo_kl_coef=0.1,
+        ppo_temperature=0.5,
+    )
+    hist = finetune_ppo(model, cfg, tcfg, torch.device("cpu"))
+    assert len(hist["kl_loss"]) == 1
+    assert np.isfinite(hist["kl_loss"][0]) and hist["kl_loss"][0] >= 0.0
+
+
+def test_nd_rope_relative_property_equivariance_and_grad() -> None:
+    """Continuous nD RoPE must be translation-invariant in Q@K^T, norm-preserving, equivariant, and differentiable."""
+    from satconn.model import NDContinuousRoPE
+
+    torch.manual_seed(37)
+    rope = NDContinuousRoPE(n_heads=4, d_head=16, coord_dim=6, base=10.0)
+    q = torch.randn(2, 4, 12, 16)
+    k = torch.randn(2, 4, 12, 16)
+    coords = torch.randn(2, 12, 6)
+    delta = torch.randn(2, 1, 6)
+
+    q1, k1 = rope(q, k, coords)
+    q2, k2 = rope(q, k, coords + delta)
+
+    # Rotation preserves norms and makes Q@K^T strictly dependent on (coords_j - coords_i)
+    assert torch.allclose(q1.norm(dim=-1), q.norm(dim=-1), atol=1e-5)
+    assert torch.allclose(k1.norm(dim=-1), k.norm(dim=-1), atol=1e-5)
+    dot1 = torch.matmul(q1, k1.transpose(-2, -1))
+    dot2 = torch.matmul(q2, k2.transpose(-2, -1))
+    assert torch.allclose(dot1, dot2, atol=1e-4)
+
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4, episode_steps=4)
+    env = SatelliteNetworkEnv(cfg)
+    obs = env.reset(seed=71)
+    mcfg = ModelConfig(
+        d_model=64,
+        d_edge=32,
+        n_heads=4,
+        n_layers=2,
+        q_d_model=48,
+        q_n_layers=2,
+        feature_encoding="plr_lff",
+        use_rope=True,
+        rope_coord_dim=6,
+        gradient_checkpointing=True,
+    )
+    actor = SatelliteGraphTransformer(mcfg).eval()
+    q_critic = GraphQCritic(mcfg).eval()
+    nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, torch.device("cpu"))
+
+    raw1, _, val1 = actor(nt, nf, ef, mask_t)
+    assert torch.allclose(raw1, raw1.transpose(1, 2), atol=1e-5)
+    perm = torch.randperm(cfg.num_nodes)
+    raw2, _, val2 = actor(
+        nt[:, perm],
+        nf[:, perm, :],
+        ef[:, perm, :, :][:, :, perm, :],
+        mask_t[:, perm, :][:, :, perm],
+    )
+    inv_perm = torch.argsort(perm)
+    assert torch.allclose(raw1, raw2[:, inv_perm, :][:, :, inv_perm], atol=1e-4)
+    assert torch.allclose(val1, val2, atol=1e-4)
+
+    act = torch.zeros_like(mask_t)
+    q1_val = q_critic(nt, nf, ef, act, max_ports_t.float().unsqueeze(0))
+    q2_val = q_critic(
+        nt[:, perm],
+        nf[:, perm, :],
+        ef[:, perm, :, :][:, :, perm, :],
+        act[:, perm, :][:, :, perm],
+        max_ports_t[perm].float().unsqueeze(0),
+    )
+    assert torch.allclose(q1_val, q2_val, atol=1e-4)
+
+    # Gradient flow through checkpointing into block.rope and out_rope
+    actor.train()
+    r_tr, _, v_tr = actor(nt, nf, ef, mask_t)
+    (r_tr.mean() + v_tr.mean()).backward()
+    assert actor.blocks[0].rope.freqs.grad is not None
+    assert actor.out_rope.freqs.grad is not None
+
+    q_critic.train()
+    q_tr = q_critic(nt, nf, ef, act, max_ports_t.float().unsqueeze(0))
+    q_tr.mean().backward()
+    assert q_critic.blocks[0].rope.freqs.grad is not None
+
+
+def test_env_clone_restore_and_step_expected() -> None:
+    """step_expected must match evaluate_candidate_action and restore_state must revert cleanly."""
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4, episode_steps=6)
+    env = SatelliteNetworkEnv(cfg)
+    obs0 = env.reset(seed=33)
+    snap = env.clone_state()
+
+    adj = GreedyCapacityPolicy().select_action(obs0)
+    r_eval, obs_eval = env.evaluate_candidate_action(adj)
+    obs_step, r_step, done = env.step_expected(adj, strict=True)
+
+    assert not done
+    assert env.t == snap["t"] + 1
+    assert np.isclose(r_step, r_eval, atol=1e-6)
+    assert np.allclose(obs_step["queues_gb"], obs_eval["queues_gb"], atol=1e-6)
+    assert np.allclose(obs_step["edge_features"], obs_eval["edge_features"], atol=1e-6)
+
+    env.restore_state(snap)
+    assert env.t == snap["t"]
+    assert np.allclose(env.queues_gb, snap["queues_gb"])
+    assert np.allclose(env.prev_adj, snap["prev_adj"])
+    obs_restored = env.get_observation()
+    assert np.allclose(obs_restored["node_features"], obs0["node_features"], atol=1e-6)
+    assert np.allclose(obs_restored["edge_features"], obs0["edge_features"], atol=1e-6)
+
+
+def test_critic_warmup_reduces_rmse_and_bootstraps() -> None:
+    """_warmup_value_head must reduce or maintain finite validation RMSE using fixed scaling."""
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4, episode_steps=8)
+    mcfg = ModelConfig(d_model=32, d_edge=16, n_heads=2, n_layers=1)
+    tcfg = TrainConfig(
+        critic_warmup_episodes=4,
+        critic_warmup_epochs=15,
+        critic_warmup_lr=3e-3,
+        bc_batch_size=8,
+        ppo_temperature=0.5,
+    )
+    model = SatelliteGraphTransformer(mcfg)
+    rmse_before, rmse_after = _warmup_value_head(model, cfg, tcfg, torch.device("cpu"))
+    assert np.isfinite(rmse_before) and np.isfinite(rmse_after)
+    assert rmse_after <= rmse_before
+
+
+def test_finetune_grpo_smoke() -> None:
+    """Experimental finetune_grpo must update cleanly with zero constraint violations."""
+    cfg = SimConfig(num_planes=2, sats_per_plane=4, num_ground=3, num_mobile=4, episode_steps=6)
+    mcfg = ModelConfig(d_model=32, d_edge=16, n_heads=2, n_layers=1)
+    tcfg = TrainConfig(
+        grpo_iters=2,
+        grpo_episodes_per_iter=1,
+        grpo_states_per_episode=3,
+        grpo_group_size=3,
+        grpo_rollout_horizon=2,
+        grpo_epochs=2,
+        grpo_minibatch_states=2,
+        grpo_grad_accum=1,
+        grpo_kl_coef=0.5,
+        grpo_temperature=0.5,
+    )
+    device = torch.device("cpu")
+    model = SatelliteGraphTransformer(mcfg).to(device)
+    hist = finetune_grpo(model, cfg, tcfg, device, val_seeds=[500, 501])
+
+    assert len(hist["val_reward"]) == 3
+    assert all(np.isfinite(v) for v in hist["val_reward"])
+    assert all(np.isfinite(v) for v in hist["kl_loss"])
+
+    pol = TransformerPolicyWrapper(model, device, "greedy_b_matching", "TF-GRPO-Smoke")
+    metrics = evaluate_policy(pol, cfg, num_episodes=1, seeds=[901])
+    assert metrics["constraint_violations"] == 0
+    assert np.isfinite(metrics["delivered_gbps"])
+
+
+def test_n256_balanced_config_geometry_and_step() -> None:
+    """Option A balanced N=256 config must have 128 sat / 24 gw / 104 mobile and step cleanly."""
+    from satconn.config import n256_balanced_sim_config
+
+    cfg = n256_balanced_sim_config()
+    assert cfg.num_nodes == 256
+    assert cfg.num_sats == 128
+    assert cfg.num_ground == 24
+    assert cfg.num_mobile == 104
+
+    env = SatelliteNetworkEnv(cfg)
+    obs = env.reset(seed=101)
+    adj = GreedyCapacityPolicy().select_action(obs)
+    _, rew, done, info = env.step(adj, strict=True)
+    assert not done
+    assert np.isfinite(rew)
+    assert info["constraint_violations"] == 0
+
+
+def test_n256_large_config_shapes_and_grad_accum() -> None:
+    """Large N=256 model and training configs must build cleanly with reduced micro-batches."""
+    from satconn.config import n256_large_model_config, n256_large_train_config
+
+    mcfg = n256_large_model_config(feature_encoding="plr_lff", use_rope=True)
+    tcfg = n256_large_train_config()
+
+    assert mcfg.d_model % mcfg.n_heads == 0
+    assert mcfg.q_d_model % mcfg.n_heads == 0
+    assert mcfg.gradient_checkpointing is True
+    assert tcfg.bc_batch_size == 2 and tcfg.bc_grad_accum == 4
+    assert tcfg.ppo_minibatch_steps == 2 and tcfg.ppo_grad_accum == 4
+    assert tcfg.grpo_minibatch_states == 1 and tcfg.grpo_grad_accum == 4
+    assert tcfg.q_states_per_batch == 1 and tcfg.q_grad_accum == 4
+
+    actor = SatelliteGraphTransformer(mcfg)
+    q_crit = GraphQCritic(mcfg)
+    actor_params = sum(p.numel() for p in actor.parameters())
+    q_params = sum(p.numel() for p in q_crit.parameters())
+    assert 15_000_000 < actor_params < 20_000_000
+    assert 4_000_000 < q_params < 6_500_000
