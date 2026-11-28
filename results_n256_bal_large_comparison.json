@@ -1,0 +1,12 @@
+{
+  "dirs": [
+    "results_n256_bal_large_raw",
+    "results_n256_bal_large_plr",
+    "results_n256_bal_large_plr_rope"
+  ],
+  "variants": [
+    "raw",
+    "plr",
+    "plr_rope"
+  ]
+}

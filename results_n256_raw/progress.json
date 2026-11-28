@@ -1,0 +1,213 @@
+{
+  "config": {
+    "encoding": "raw",
+    "actor_params": 5577267,
+    "q_params": 2176609,
+    "num_nodes": 256,
+    "val_samples": 588,
+    "timestamp": "2026-11-27 01:53:26"
+  },
+  "stage1": {
+    "elapsed_s": 3898.5,
+    "best_val_f1": 0.8889279263109254,
+    "val_v_rmse": 1127.9033360534236,
+    "timestamp": "2026-11-26 17:42:28"
+  },
+  "stage2_pretrained_ppo": {
+    "elapsed_s": 4648.0,
+    "critic_rmse_before": 988.5434620311152,
+    "critic_rmse_after": 1309.117336990102,
+    "kl_coef": 0.08,
+    "ppo_temperature": 0.5,
+    "kl_loss": [
+      0.011066642353155961,
+      0.01415490498766303,
+      0.018335863660710553,
+      0.02139493141633769,
+      0.023250760386387508,
+      0.026397389375294247,
+      0.029203644146521886,
+      0.033545741764828566,
+      0.03592533045448363,
+      0.039775083772838116,
+      0.04483017266417543,
+      0.04920603204518557,
+      0.05345386220142245,
+      0.05766961180294553,
+      0.061210647442688546,
+      0.06872869863485297,
+      0.06811015587300062,
+      0.07010214210798343,
+      0.08067471521596113,
+      0.07816315790017446
+    ],
+    "val_reward": [
+      263.3735000901614,
+      263.1771918284769,
+      262.2702802474284,
+      258.05385339609694,
+      251.57592021799368,
+      250.16139460247095,
+      245.91942504734683,
+      246.01716941538243,
+      249.271731140882,
+      246.69145959557454,
+      243.80203728668417,
+      242.04980611404778,
+      243.68911981951467,
+      243.032255265289,
+      242.43690235156217,
+      241.31257797326487,
+      239.2817445975575,
+      237.22275075415868,
+      238.4937803700632,
+      240.4852792196401,
+      240.43526189043814
+    ],
+    "timestamp": "2026-11-27 03:10:54"
+  },
+  "stage3_q_critic": {
+    "elapsed_s": 1794.4,
+    "states": 1200,
+    "val_rmse": 418.825970003589,
+    "best_rank_acc": 0.9176781002638522,
+    "timestamp": "2026-11-27 01:16:14"
+  },
+  "stage4_eval": {
+    "results": [
+      {
+        "policy": "GreedyCapacity",
+        "delivered_gbps": 17.703546677673557,
+        "demand_satisfaction_pct": 4.732541779826431,
+        "mean_latency_ms": 47.10712714340725,
+        "latency_stretch": 5.352319994543814,
+        "mean_queue_gb": 144.61211858280157,
+        "drop_rate_pct": 86.61618125954564,
+        "connectivity_pct": 11.412326388888888,
+        "link_churn_pct": 13.086690820114022,
+        "step_reward": -139.04648374565176,
+        "inference_ms": 2.8691764448740287,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166668
+      },
+      {
+        "policy": "LookaheadHeuristic",
+        "delivered_gbps": 59.83835256437337,
+        "demand_satisfaction_pct": 15.996088733113394,
+        "mean_latency_ms": 46.51904792138372,
+        "latency_stretch": 5.693029093713594,
+        "mean_queue_gb": 142.97478579671687,
+        "drop_rate_pct": 75.43556909544813,
+        "connectivity_pct": 62.77430555555556,
+        "link_churn_pct": 5.517169220188177,
+        "step_reward": -73.88248627560124,
+        "inference_ms": 3.7617168992437655,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166668
+      },
+      {
+        "policy": "ExactMILPOracle",
+        "delivered_gbps": 309.48596354451854,
+        "demand_satisfaction_pct": 82.73230666211036,
+        "mean_latency_ms": 24.92957233921951,
+        "latency_stretch": 2.9315517814959997,
+        "mean_queue_gb": 102.98080427581536,
+        "drop_rate_pct": 10.90794810835822,
+        "connectivity_pct": 78.02517361111111,
+        "link_churn_pct": 12.70902905538495,
+        "step_reward": 288.01524388288806,
+        "inference_ms": 841.3045874991076,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166668
+      },
+      {
+        "policy": "Transformer-BC (Row Top-K Mutual)",
+        "delivered_gbps": 282.8257458465211,
+        "demand_satisfaction_pct": 75.60545256828294,
+        "mean_latency_ms": 25.494118652026454,
+        "latency_stretch": 3.0379286336496607,
+        "mean_queue_gb": 106.38779842478388,
+        "drop_rate_pct": 17.77483294073234,
+        "connectivity_pct": 80.55555555555556,
+        "link_churn_pct": 7.367571575143722,
+        "step_reward": 250.83184368003094,
+        "inference_ms": 53.92054849296983,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166664
+      },
+      {
+        "policy": "Transformer-BC (Greedy b-Matching)",
+        "delivered_gbps": 293.59834393006633,
+        "demand_satisfaction_pct": 78.48520154942638,
+        "mean_latency_ms": 26.803060513780068,
+        "latency_stretch": 3.192078241882211,
+        "mean_queue_gb": 102.49095637661092,
+        "drop_rate_pct": 15.11679546823273,
+        "connectivity_pct": 83.61111111111111,
+        "link_churn_pct": 6.964962854800083,
+        "step_reward": 266.36403114395154,
+        "inference_ms": 52.991235998342745,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166664
+      },
+      {
+        "policy": "Transformer-BC+PPO (Pretrained V-Critic)",
+        "delivered_gbps": 293.59834393006633,
+        "demand_satisfaction_pct": 78.48520154942638,
+        "mean_latency_ms": 26.803060513780068,
+        "latency_stretch": 3.192078241882211,
+        "mean_queue_gb": 102.49095637661092,
+        "drop_rate_pct": 15.11679546823273,
+        "connectivity_pct": 83.61111111111111,
+        "link_churn_pct": 6.964962854800083,
+        "step_reward": 266.36403114395154,
+        "inference_ms": 53.020048822290846,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166664
+      },
+      {
+        "policy": "Transformer-BC + Q-Critic (Best-of-K)",
+        "delivered_gbps": 295.6135331179992,
+        "demand_satisfaction_pct": 79.02390530183177,
+        "mean_latency_ms": 26.574955051437275,
+        "latency_stretch": 3.1585958868585364,
+        "mean_queue_gb": 103.72044168904071,
+        "drop_rate_pct": 14.468410317584937,
+        "connectivity_pct": 84.23958333333334,
+        "link_churn_pct": 7.230372978952865,
+        "step_reward": 269.5186314672644,
+        "inference_ms": 425.5158769137779,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166664
+      },
+      {
+        "policy": "Transformer-BC+PPO + Q-Critic (Best-of-K)",
+        "delivered_gbps": 295.6135331179992,
+        "demand_satisfaction_pct": 79.02390530183177,
+        "mean_latency_ms": 26.574955051437275,
+        "latency_stretch": 3.1585958868585364,
+        "mean_queue_gb": 103.72044168904071,
+        "drop_rate_pct": 14.468410317584937,
+        "connectivity_pct": 84.23958333333334,
+        "link_churn_pct": 7.230372978952865,
+        "step_reward": 269.5186314672644,
+        "inference_ms": 424.2433911257831,
+        "constraint_violations": 0,
+        "mean_feasible_sat_deg": 16.044440104166664
+      }
+    ],
+    "scalability": {
+      "baseline": {
+        "num_nodes": 256,
+        "transformer_ms": 54.22809220617637,
+        "milp_ms": 1033.2713795942254
+      },
+      "1.5x_scale": {
+        "num_nodes": 384,
+        "transformer_ms": 117.28986259549856,
+        "milp_ms": 1051.3047748012468
+      }
+    },
+    "timestamp": "2026-11-27 03:29:38"
+  }
+}
