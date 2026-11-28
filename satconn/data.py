@@ -202,14 +202,15 @@ def _aggregate_worker_eval(
 
 
 def _worker_q_episode_candidates(
-    args: Tuple[SimConfig, int, List[Tuple[np.ndarray, float]], float]
+    args: Tuple
 ) -> List[Dict[str, np.ndarray]]:
     """Reconstruct an episode using recorded BC score trajectories and evaluate 7 contrastive actions/step."""
-    sim_cfg, ep_seed, step_scores_and_thresh, gamma_unused = args
+    sim_cfg, ep_seed, step_scores_and_thresh, _gamma = args[:4]
+    milp_time_limit = float(args[4]) if len(args) > 4 else 0.25
     env = SatelliteNetworkEnv(sim_cfg)
     greedy_pol = GreedyCapacityPolicy()
     lookahead_pol = LookaheadHeuristicPolicy(sim_cfg)
-    oracle_pol = ExactMILPOracle(sim_cfg, time_limit=0.25)
+    oracle_pol = ExactMILPOracle(sim_cfg, time_limit=milp_time_limit)
     rng = np.random.default_rng(ep_seed + 13)
 
     obs = env.reset(seed=ep_seed)
@@ -300,6 +301,8 @@ def prepare_val_and_test_datasets(
     gamma: float = 0.95,
     num_workers: int = 16,
     rebuild: bool = False,
+    val_time_limit: float = 0.35,
+    milp_time_limit: float = 0.4,
 ) -> Dict[str, object]:
     """Prepare and cache fixed validation oracle dataset + test baseline results in parallel."""
     os.makedirs(data_dir, exist_ok=True)
@@ -334,13 +337,13 @@ def prepare_val_and_test_datasets(
     val_data: List[Dict[str, np.ndarray]] = []
     mp_ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(max_workers=num_workers, mp_context=mp_ctx) as pool:
-        val_tasks = [(sim_cfg, s, gamma, 0.35, 0.2) for s in val_seeds]
+        val_tasks = [(sim_cfg, s, gamma, val_time_limit, max(0.2, val_time_limit * 0.6)) for s in val_seeds]
         for ep_samples, _ in pool.map(_worker_oracle_episode, val_tasks):
             val_data.extend(ep_samples)
 
         test_baselines: List[Dict[str, float]] = []
         for pol_name in ("GreedyCapacity", "LookaheadHeuristic", "ExactMILPOracle"):
-            tasks = [(sim_cfg, pol_name, s, 0.4) for s in test_seeds]
+            tasks = [(sim_cfg, pol_name, s, milp_time_limit) for s in test_seeds]
             ep_stats = list(pool.map(_worker_eval_baseline_episode, tasks))
             test_baselines.append(
                 _aggregate_worker_eval(pol_name, ep_stats, sim_cfg.slot_duration_sec)
@@ -413,6 +416,7 @@ class StreamingOracleBuffer:
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
+        self.buffer.clear()
 
     def _submit_one(self) -> None:
         assert self._pool is not None

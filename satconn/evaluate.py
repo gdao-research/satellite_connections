@@ -98,13 +98,22 @@ class QCriticRerankPolicy:
 
             k_cnt = len(candidates)
             act_t = torch.from_numpy(np.stack(candidates)).float().to(self.device)
-            q_vals = self.q_model(
-                nt.expand(k_cnt, -1),
-                nf.expand(k_cnt, -1, -1),
-                ef.expand(k_cnt, -1, -1, -1),
-                act_t,
-                max_ports_t.float().unsqueeze(0).expand(k_cnt, -1),
-            )
+            ports_f = max_ports_t.float().unsqueeze(0)
+            q_chunks = []
+            chunk_sz = 2
+            for start in range(0, k_cnt, chunk_sz):
+                end = min(start + chunk_sz, k_cnt)
+                c_len = end - start
+                q_chunks.append(
+                    self.q_model(
+                        nt.expand(c_len, -1),
+                        nf.expand(c_len, -1, -1),
+                        ef.expand(c_len, -1, -1, -1),
+                        act_t[start:end],
+                        ports_f.expand(c_len, -1),
+                    )
+                )
+            q_vals = torch.cat(q_chunks, dim=0)
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
             best_idx = int(torch.argmax(q_vals).item())

@@ -1,5 +1,6 @@
 """Two-stage + Q-critic training pipelines: MILP BC+V pretraining, PPO, Q(s,A), and Q-AWR."""
 
+import copy
 import os
 from typing import Dict, List, Optional, Tuple
 
@@ -254,12 +255,7 @@ def train_imitation(
             batch = [train_data[i] for i in order[start : start + train_cfg.bc_batch_size]]
             nt, nf, ef, mask, _, _, mc_ret = _collate_batch(batch, device)
             with torch.no_grad():
-                z = model.edge_proj(ef)
-                z = 0.5 * (z + z.transpose(1, 2))
-                h = model.node_type_emb(nt) + model.node_proj(nf)
-                for blk in model.blocks:
-                    h, z = blk(h, z)
-                h = model.final_norm(h)
+                h, _, _ = model.encode_backbone(nt, nf, ef)
                 pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values], dim=-1)
             vals = model.value_head(pooled).squeeze(-1)
             v_loss = F.smooth_l1_loss(vals / 100.0, mc_ret / 100.0)
@@ -325,9 +321,9 @@ def _warmup_value_head(
     train_cfg: TrainConfig,
     device: torch.device,
 ) -> Tuple[float, float]:
-    """Phase 2a: Freeze actor/backbone and fit value_head to on-policy BC stochastic returns."""
+    """Phase 2a: Freeze actor/backbone and fit value_head to infinite-horizon bootstrapped MC returns."""
     env = SatelliteNetworkEnv(sim_cfg)
-    warmup_samples: List[Dict[str, np.ndarray]] = []
+    warmup_samples: List[Tuple[int, Dict[str, np.ndarray]]] = []
     model.eval()
 
     for ep in range(train_cfg.critic_warmup_episodes):
@@ -339,7 +335,11 @@ def _warmup_value_head(
                 nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, device)
                 _, masked_scores, _ = model(nt, nf, ef, mask_t)
                 adj, _, _, _ = model.sample_b_matching_action(
-                    masked_scores[0], mask_t[0], max_ports_t, deterministic=False
+                    masked_scores[0],
+                    mask_t[0],
+                    max_ports_t,
+                    deterministic=False,
+                    temperature=train_cfg.ppo_temperature,
                 )
             next_obs, rew, done, _ = env.step(adj, strict=True)
             ep_obs.append(obs)
@@ -348,52 +348,115 @@ def _warmup_value_head(
             if done:
                 break
 
-        running_g = 0.0
+        tail_start = max(0, len(ep_rew) // 2)
+        tail_mean_r = float(np.mean(ep_rew[tail_start:])) if ep_rew else 0.0
+        running_g = tail_mean_r / max(1.0 - train_cfg.gamma, 1e-3)
+        ep_samples: List[Tuple[int, Dict[str, np.ndarray]]] = []
         for o, r in reversed(list(zip(ep_obs, ep_rew))):
             running_g = r + train_cfg.gamma * running_g
-            warmup_samples.append(_make_sample(o, o["mask"], mc_return=running_g))
+            ep_samples.append((ep, _make_sample(o, o["mask"], mc_return=running_g)))
+        ep_samples.reverse()
+        warmup_samples.extend(ep_samples)
 
-    def _compute_rmse() -> float:
+    if not warmup_samples:
+        return 0.0, 0.0
+
+    # Precompute frozen pooled backbone representations once under eval()
+    ep_ids = np.array([ep_i for ep_i, _ in warmup_samples], dtype=np.int64)
+    samples_only = [s for _, s in warmup_samples]
+    pooled_chunks: List[torch.Tensor] = []
+    ret_chunks: List[torch.Tensor] = []
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, len(samples_only), train_cfg.bc_batch_size):
+            b = samples_only[start : start + train_cfg.bc_batch_size]
+            nt, nf, ef, _, _, _, ret_b = _collate_batch(b, device)
+            h, _, _ = model.encode_backbone(nt, nf, ef)
+            pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values], dim=-1)
+            pooled_chunks.append(pooled)
+            ret_chunks.append(ret_b)
+    pooled_all = torch.cat(pooled_chunks, dim=0)
+    ret_all = torch.cat(ret_chunks, dim=0)
+
+    n_eps = int(ep_ids.max()) + 1
+    if n_eps >= 2:
+        n_val_eps = max(1, int(round(0.2 * n_eps)))
+        val_mask_np = ep_ids >= (n_eps - n_val_eps)
+        train_idx = np.where(~val_mask_np)[0]
+        val_idx = np.where(val_mask_np)[0]
+    else:
+        train_idx = np.arange(len(samples_only))
+        val_idx = np.arange(len(samples_only))
+
+    def _eval_pooled_rmse(indices: np.ndarray) -> float:
         model.eval()
-        sq_err = 0.0
-        cnt = 0
         with torch.no_grad():
-            for start in range(0, len(warmup_samples), train_cfg.bc_batch_size):
-                b = warmup_samples[start : start + train_cfg.bc_batch_size]
-                nt, nf, ef, mask_b, _, _, ret_b = _collate_batch(b, device)
-                _, _, vals = model(nt, nf, ef, mask_b)
-                sq_err += float(((vals - ret_b) ** 2).sum().item())
-                cnt += int(ret_b.numel())
-        return float(np.sqrt(sq_err / max(cnt, 1)))
+            preds = model.value_head(pooled_all[indices]).squeeze(-1)
+            targs = ret_all[indices]
+            return float(torch.sqrt(((preds - targs) ** 2).mean()).item())
 
-    rmse_before = _compute_rmse()
+    rmse_before = _eval_pooled_rmse(val_idx)
+    loss_scale = max(float(ret_all[train_idx].std().item()), 100.0)
+    best_val_rmse = rmse_before
+    best_v_state = {k: v.detach().cpu().clone() for k, v in model.value_head.state_dict().items()}
+    mb_size = min(64, max(1, len(train_idx)))
+
     opt_v = torch.optim.Adam(model.value_head.parameters(), lr=train_cfg.critic_warmup_lr)
     rng = np.random.default_rng(train_cfg.seed + 31)
 
-    model.train()
     for _ in range(train_cfg.critic_warmup_epochs):
-        perm = rng.permutation(len(warmup_samples))
-        for start in range(0, len(perm), train_cfg.bc_batch_size):
-            b = [warmup_samples[i] for i in perm[start : start + train_cfg.bc_batch_size]]
-            nt, nf, ef, mask_b, _, _, ret_b = _collate_batch(b, device)
-            # Only value_head is updated; backbone can be frozen under no_grad or optimizer scope
-            with torch.no_grad():
-                z = model.edge_proj(ef)
-                z = 0.5 * (z + z.transpose(1, 2))
-                h = model.node_type_emb(nt) + model.node_proj(nf)
-                for blk in model.blocks:
-                    h, z = blk(h, z)
-                h = model.final_norm(h)
-                pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values], dim=-1)
-            vals = model.value_head(pooled).squeeze(-1)
-            loss = F.smooth_l1_loss(vals / 100.0, ret_b / 100.0)
+        model.value_head.train()
+        perm = rng.permutation(train_idx)
+        for start in range(0, len(perm), mb_size):
+            idx_t = torch.from_numpy(perm[start : start + mb_size]).to(device=device, dtype=torch.long)
+            vals = model.value_head(pooled_all[idx_t]).squeeze(-1)
+            targs = ret_all[idx_t]
+            loss = F.mse_loss(vals / loss_scale, targs / loss_scale)
             opt_v.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.value_head.parameters(), max_norm=1.0)
             opt_v.step()
 
-    rmse_after = _compute_rmse()
-    return rmse_before, rmse_after
+        cur_val_rmse = _eval_pooled_rmse(val_idx)
+        if cur_val_rmse <= best_val_rmse:
+            best_val_rmse = cur_val_rmse
+            best_v_state = {k: v.detach().cpu().clone() for k, v in model.value_head.state_dict().items()}
+
+    model.value_head.load_state_dict({k: v.to(device) for k, v in best_v_state.items()})
+    ret_mean = float(ret_all[train_idx].mean().item())
+    ret_std = float(ret_all[train_idx].std().item())
+    print(
+        f"  Critic warmup: RMSE {rmse_before:.2f} -> {best_val_rmse:.2f} "
+        f"(target mean={ret_mean:.1f}, std={ret_std:.1f})",
+        flush=True,
+    )
+    return rmse_before, best_val_rmse
+
+
+def _edge_kl_loss(
+    raw_sym_b: torch.Tensor,
+    model: SatelliteGraphTransformer,
+    ref_model: Optional[SatelliteGraphTransformer],
+    nt: torch.Tensor,
+    nf: torch.Tensor,
+    ef: torch.Tensor,
+    mask_b: torch.Tensor,
+    triu_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute exact edge-Bernoulli KL(pi_new || pi_ref) over upper-triangular feasible edges."""
+    if ref_model is None:
+        return raw_sym_b.sum() * 0.0
+    valid_e = (mask_b > 0.5) & triu_mask
+    if not bool(valid_e.any()):
+        return raw_sym_b.sum() * 0.0
+    with torch.no_grad():
+        ref_raw_b, _, _ = ref_model(nt, nf, ef, mask_b)
+    p_new = torch.sigmoid((raw_sym_b - model.stop_logit)[valid_e]).clamp(1e-6, 1.0 - 1e-6)
+    p_ref = torch.sigmoid((ref_raw_b - ref_model.stop_logit)[valid_e]).clamp(1e-6, 1.0 - 1e-6)
+    return (
+        p_new * (torch.log(p_new) - torch.log(p_ref))
+        + (1.0 - p_new) * (torch.log(1.0 - p_new) - torch.log(1.0 - p_ref))
+    ).mean()
 
 
 def finetune_ppo(
@@ -414,6 +477,12 @@ def finetune_ppo(
         rmse_before, rmse_after = _warmup_value_head(model, sim_cfg, train_cfg, device)
 
     dp_model = _maybe_dp(model, device, use_dp=use_dp)
+    ref_model: Optional[SatelliteGraphTransformer] = None
+    if train_cfg.ppo_kl_coef > 0.0:
+        ref_model = copy.deepcopy(model).to(device).eval()
+        for param in ref_model.parameters():
+            param.requires_grad_(False)
+
     actor_params = [p for n, p in model.named_parameters() if not n.startswith("value_head.")]
     critic_params = list(model.value_head.parameters())
     optimizer = torch.optim.Adam(
@@ -421,6 +490,11 @@ def finetune_ppo(
             {"params": actor_params, "lr": train_cfg.rl_lr},
             {"params": critic_params, "lr": train_cfg.rl_critic_lr},
         ]
+    )
+    batch_episodes = max(1, min(train_cfg.ppo_batch_episodes, train_cfg.rl_episodes))
+    n_iters = max(1, train_cfg.rl_episodes // batch_episodes)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, n_iters), eta_min=1e-6
     )
     env = SatelliteNetworkEnv(sim_cfg)
 
@@ -434,13 +508,16 @@ def finetune_ppo(
         "val_reward": [best_val_reward],
         "policy_loss": [],
         "value_loss": [],
+        "kl_loss": [],
         "critic_rmse_before": [rmse_before],
         "critic_rmse_after": [rmse_after],
     }
 
-    batch_episodes = 4
-    n_iters = max(1, train_cfg.rl_episodes // batch_episodes)
     log_every = max(1, n_iters // 10)
+    triu_mask = torch.triu(
+        torch.ones((sim_cfg.num_nodes, sim_cfg.num_nodes), device=device, dtype=torch.bool),
+        diagonal=1,
+    ).unsqueeze(0)
 
     for it in range(n_iters):
         trajectories = []
@@ -457,7 +534,11 @@ def finetune_ppo(
                     nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, device)
                     _, masked_scores, value = model(nt, nf, ef, mask_t)
                     adj, act_seq, log_prob, _ = model.sample_b_matching_action(
-                        masked_scores[0], mask_t[0], max_ports_t, deterministic=False
+                        masked_scores[0],
+                        mask_t[0],
+                        max_ports_t,
+                        deterministic=False,
+                        temperature=train_cfg.ppo_temperature,
                     )
                 next_obs, reward, done, _ = env.step(adj, strict=True)
                 steps.append(
@@ -478,15 +559,13 @@ def finetune_ppo(
             T = len(steps)
             adv = np.zeros(T, dtype=np.float32)
             gae = 0.0
-            next_val = 0.0
+            with torch.no_grad():
+                nt_f, nf_f, ef_f, mask_f, _ = obs_to_tensors(obs, device)
+                _, _, v_f = model(nt_f, nf_f, ef_f, mask_f)
+                next_val = float(v_f.item())
             for t in reversed(range(T)):
-                non_terminal = 1.0 - steps[t]["done"]
-                delta = (
-                    steps[t]["reward"]
-                    + train_cfg.gamma * next_val * non_terminal
-                    - steps[t]["value"]
-                )
-                gae = delta + train_cfg.gamma * train_cfg.gae_lambda * non_terminal * gae
+                delta = steps[t]["reward"] + train_cfg.gamma * next_val - steps[t]["value"]
+                gae = delta + train_cfg.gamma * train_cfg.gae_lambda * gae
                 adv[t] = gae
                 next_val = steps[t]["value"]
             ret = adv + np.array([s["value"] for s in steps], dtype=np.float32)
@@ -502,14 +581,18 @@ def finetune_ppo(
         for i, s in enumerate(trajectories):
             s["norm_adv"] = float(advs[i])
 
+        iter_ret_scale = max(float(np.std([s["return"] for s in trajectories])), 100.0)
         dp_model.train()
         rng = np.random.default_rng(train_cfg.seed + it)
-        p_losses, v_losses = [], []
-        minibatch_steps = 8
+        p_losses, v_losses, kl_losses = [], [], []
+        minibatch_steps = max(1, train_cfg.ppo_minibatch_steps)
+        grad_accum = max(1, train_cfg.ppo_grad_accum)
+        mb_count = (len(trajectories) + minibatch_steps - 1) // minibatch_steps
 
         for _ in range(train_cfg.ppo_epochs):
             perm = rng.permutation(len(trajectories))
-            for start in range(0, len(perm), minibatch_steps):
+            optimizer.zero_grad()
+            for mb_idx_num, start in enumerate(range(0, len(perm), minibatch_steps)):
                 mb_idx = perm[start : start + minibatch_steps]
                 mb = [trajectories[i] for i in mb_idx]
 
@@ -527,7 +610,7 @@ def finetune_ppo(
                     ],
                     device,
                 )
-                _, masked_scores_b, values_b = dp_model(
+                raw_sym_b, masked_scores_b, values_b = dp_model(
                     nt, nf, ef, mask_b, detach_value_backbone=True
                 )
 
@@ -539,6 +622,7 @@ def finetune_ppo(
                         mask_b[idx_in_mb],
                         max_ports_b[idx_in_mb].long(),
                         s["action_seq"],
+                        temperature=train_cfg.ppo_temperature,
                     )
                     n_act = max(len(s["action_seq"]), 1)
                     log_probs.append(lp / n_act)
@@ -554,20 +638,33 @@ def finetune_ppo(
                 surr1 = ratio * adv_t
                 surr2 = torch.clamp(ratio, 1.0 - train_cfg.ppo_clip, 1.0 + train_cfg.ppo_clip) * adv_t
                 policy_loss = -torch.min(surr1, surr2).mean()
-                value_loss = F.smooth_l1_loss(values_b / 100.0, ret_t / 100.0)
+                value_loss = F.smooth_l1_loss(values_b / iter_ret_scale, ret_t / iter_ret_scale)
 
-                loss = policy_loss + 0.5 * value_loss - train_cfg.entropy_coef * entropy
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+                kl_loss = _edge_kl_loss(
+                    raw_sym_b, model, ref_model, nt, nf, ef, mask_b, triu_mask
+                )
+
+                loss = (
+                    policy_loss
+                    + 0.5 * value_loss
+                    - train_cfg.entropy_coef * entropy
+                    + train_cfg.ppo_kl_coef * kl_loss
+                )
+                (loss / grad_accum).backward()
+                if (mb_idx_num + 1) % grad_accum == 0 or (mb_idx_num + 1) == mb_count:
+                    nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                    optimizer.zero_grad()
 
                 p_losses.append(float(policy_loss.item()))
                 v_losses.append(float(value_loss.item()))
+                kl_losses.append(float(kl_loss.item()))
 
+        scheduler.step()
         history["episode_reward"].append(float(np.mean(ep_mean_rewards)))
         history["policy_loss"].append(float(np.mean(p_losses)))
         history["value_loss"].append(float(np.mean(v_losses)))
+        history["kl_loss"].append(float(np.mean(kl_losses)))
 
         val_reward = _evaluate_greedy_policy_reward(model, sim_cfg, device, val_seeds)
         history["val_reward"].append(val_reward)
@@ -578,7 +675,265 @@ def finetune_ppo(
         if (it + 1) % log_every == 0 or it == n_iters - 1:
             print(
                 f"  PPO iter {it+1}/{n_iters} | ep_reward={history['episode_reward'][-1]:.2f} "
-                f"| val_reward={val_reward:.2f} (best={best_val_reward:.2f})",
+                f"| kl={history['kl_loss'][-1]:.4f} | val_reward={val_reward:.2f} (best={best_val_reward:.2f})",
+                flush=True,
+            )
+
+    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    if checkpoint_path:
+        os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+        torch.save(best_state, checkpoint_path)
+
+    return history
+
+
+def _score_grpo_group_rollout(
+    env: SatelliteNetworkEnv,
+    model: SatelliteGraphTransformer,
+    device: torch.device,
+    snap: dict,
+    cand_adjs: List[np.ndarray],
+    horizon: int,
+    gamma: float,
+) -> np.ndarray:
+    """Evaluate G candidate matchings via H-step deterministic-arrival common-random-number rollouts."""
+    g_count = len(cand_adjs)
+    returns = np.zeros(g_count, dtype=np.float64)
+    cand_obs: List[Dict[str, np.ndarray]] = []
+    cand_snaps: List[dict] = []
+    model.eval()
+
+    for adj_k in cand_adjs:
+        env.restore_state(snap)
+        obs_k, r0, _ = env.step_expected(adj_k)
+        cand_obs.append(obs_k)
+        cand_snaps.append(env.clone_state())
+        returns[len(cand_obs) - 1] = r0
+
+    thresh = float(model.stop_logit.item())
+    for h in range(1, max(1, horizon)):
+        scores_list: List[np.ndarray] = []
+        with torch.no_grad():
+            for start in range(0, g_count, 2):
+                chunk = cand_obs[start : start + 2]
+                nt_c = torch.from_numpy(np.stack([o["node_types"] for o in chunk])).long().to(device)
+                nf_c = torch.from_numpy(np.stack([o["node_features"] for o in chunk])).float().to(device)
+                ef_c = torch.from_numpy(np.stack([o["edge_features"] for o in chunk])).float().to(device)
+                mk_c = torch.from_numpy(np.stack([o["mask"] for o in chunk])).float().to(device)
+                _, masked_c, _ = model(nt_c, nf_c, ef_c, mk_c)
+                scores_list.append(masked_c.cpu().numpy())
+        scores_all = np.concatenate(scores_list, axis=0)
+        disc = gamma ** h
+        for k in range(g_count):
+            cand_adj = decode_greedy_b_matching(
+                scores_all[k], cand_obs[k]["mask"], cand_obs[k]["max_ports"], threshold=thresh
+            )
+            env.restore_state(cand_snaps[k])
+            obs_next, rh, _ = env.step_expected(cand_adj)
+            returns[k] += disc * rh
+            cand_obs[k] = obs_next
+            cand_snaps[k] = env.clone_state()
+
+    env.restore_state(snap)
+    return returns
+
+
+def finetune_grpo(
+    model: SatelliteGraphTransformer,
+    sim_cfg: SimConfig,
+    train_cfg: TrainConfig,
+    device: torch.device,
+    checkpoint_path: str = "",
+    val_seeds: Optional[List[int]] = None,
+) -> Dict[str, List[float]]:
+    """Stage 2b (Experimental): Critic-free Group Relative Policy Optimization (GRPO)."""
+    model.to(device)
+    ref_model: Optional[SatelliteGraphTransformer] = None
+    if train_cfg.grpo_kl_coef > 0.0:
+        ref_model = copy.deepcopy(model).to(device).eval()
+        for param in ref_model.parameters():
+            param.requires_grad_(False)
+
+    actor_params = [p for n, p in model.named_parameters() if not n.startswith("value_head.")]
+    n_iters = max(1, train_cfg.grpo_iters)
+    optimizer = torch.optim.Adam(actor_params, lr=train_cfg.grpo_lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=n_iters, eta_min=1e-6
+    )
+    env = SatelliteNetworkEnv(sim_cfg)
+
+    if val_seeds is None:
+        val_seeds = [train_cfg.seed + 5000 + i for i in range(4)]
+    best_val_reward = _evaluate_greedy_policy_reward(model, sim_cfg, device, val_seeds)
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    history: Dict[str, List[float]] = {
+        "val_reward": [best_val_reward],
+        "policy_loss": [],
+        "kl_loss": [],
+        "best_minus_greedy": [],
+        "mean_group_std": [],
+    }
+
+    triu_mask = torch.triu(
+        torch.ones((sim_cfg.num_nodes, sim_cfg.num_nodes), device=device, dtype=torch.bool),
+        diagonal=1,
+    ).unsqueeze(0)
+    g_size = max(2, train_cfg.grpo_group_size)
+    horizon = max(1, train_cfg.grpo_rollout_horizon)
+    minibatch_states = max(1, train_cfg.grpo_minibatch_states)
+    grad_accum = max(1, train_cfg.grpo_grad_accum)
+    log_every = max(1, n_iters // 10)
+
+    for it in range(n_iters):
+        grpo_states: List[dict] = []
+        bmg_list: List[float] = []
+        std_list: List[float] = []
+        n_pick = min(sim_cfg.episode_steps, max(1, train_cfg.grpo_states_per_episode))
+        pick_steps = set(np.linspace(0, sim_cfg.episode_steps - 1, n_pick, dtype=int).tolist())
+
+        model.eval()
+        for b in range(max(1, train_cfg.grpo_episodes_per_iter)):
+            ep_seed = train_cfg.seed + 2000 + it * max(1, train_cfg.grpo_episodes_per_iter) + b
+            obs = env.reset(seed=ep_seed)
+            for t_step in range(sim_cfg.episode_steps):
+                with torch.no_grad():
+                    nt, nf, ef, mask_t, max_ports_t = obs_to_tensors(obs, device)
+                    _, masked_scores, _ = model(nt, nf, ef, mask_t)
+                    greedy_adj = decode_greedy_b_matching(
+                        masked_scores[0].cpu().numpy(),
+                        obs["mask"],
+                        obs["max_ports"],
+                        threshold=float(model.stop_logit.item()),
+                    )
+
+                if t_step in pick_steps:
+                    snap = env.clone_state()
+                    cand_adjs: List[np.ndarray] = []
+                    action_seqs: List[List[int]] = []
+                    old_lps: List[float] = []
+                    with torch.no_grad():
+                        for k in range(g_size):
+                            adj_k, seq_k, lp_k, _ = model.sample_b_matching_action(
+                                masked_scores[0],
+                                mask_t[0],
+                                max_ports_t,
+                                deterministic=(k == 0),
+                                temperature=train_cfg.grpo_temperature,
+                            )
+                            cand_adjs.append(adj_k)
+                            action_seqs.append(seq_k)
+                            old_lps.append(float(lp_k.item()) / max(len(seq_k), 1))
+
+                    returns = _score_grpo_group_rollout(
+                        env, model, device, snap, cand_adjs, horizon, train_cfg.gamma
+                    )
+                    mu = float(np.mean(returns))
+                    sd = float(np.std(returns))
+                    bmg = float(np.max(returns) - returns[0])
+                    bmg_list.append(bmg)
+                    std_list.append(sd)
+                    if sd > 1e-2:
+                        grpo_states.append(
+                            {
+                                "obs": obs,
+                                "action_seqs": action_seqs,
+                                "old_lps": old_lps,
+                                "group_advs": ((returns - mu) / (sd + 1e-6)).astype(np.float32),
+                            }
+                        )
+
+                obs, _, done, _ = env.step(greedy_adj, strict=True)
+                if done:
+                    break
+
+        p_losses: List[float] = []
+        kl_losses: List[float] = []
+        if grpo_states:
+            model.train()
+            rng = np.random.default_rng(train_cfg.seed + 900 + it)
+            mb_count = (len(grpo_states) + minibatch_states - 1) // minibatch_states
+            for _ in range(train_cfg.grpo_epochs):
+                perm = rng.permutation(len(grpo_states))
+                optimizer.zero_grad()
+                for mb_idx_num, start in enumerate(range(0, len(perm), minibatch_states)):
+                    mb_idx = perm[start : start + minibatch_states]
+                    mb = [grpo_states[int(i)] for i in mb_idx]
+                    nt, nf, ef, mask_b, max_ports_b, _, _ = _collate_batch(
+                        [
+                            {
+                                "node_types": s["obs"]["node_types"],
+                                "node_features": s["obs"]["node_features"],
+                                "edge_features": s["obs"]["edge_features"],
+                                "mask": s["obs"]["mask"],
+                                "max_ports": s["obs"]["max_ports"],
+                                "target_adj": s["obs"]["mask"],
+                            }
+                            for s in mb
+                        ],
+                        device,
+                    )
+                    raw_sym_b, masked_scores_b, _ = model(nt, nf, ef, mask_b)
+
+                    surr_terms: List[torch.Tensor] = []
+                    ent_terms: List[torch.Tensor] = []
+                    for i_mb, s in enumerate(mb):
+                        for k in range(g_size):
+                            seq_k = s["action_seqs"][k]
+                            lp_new, ent_k = model.evaluate_b_matching_action(
+                                masked_scores_b[i_mb],
+                                mask_b[i_mb],
+                                max_ports_b[i_mb].long(),
+                                seq_k,
+                                temperature=train_cfg.grpo_temperature,
+                            )
+                            n_act = max(len(seq_k), 1)
+                            lp_norm = lp_new / n_act
+                            ratio = torch.exp(torch.clamp(lp_norm - s["old_lps"][k], -10.0, 10.0))
+                            adv_k = float(s["group_advs"][k])
+                            surr1 = ratio * adv_k
+                            surr2 = (
+                                torch.clamp(ratio, 1.0 - train_cfg.grpo_clip, 1.0 + train_cfg.grpo_clip)
+                                * adv_k
+                            )
+                            surr_terms.append(-torch.min(surr1, surr2))
+                            ent_terms.append(ent_k / n_act)
+
+                    policy_loss = torch.stack(surr_terms).mean()
+                    entropy = torch.stack(ent_terms).mean()
+                    kl_loss = _edge_kl_loss(
+                        raw_sym_b, model, ref_model, nt, nf, ef, mask_b, triu_mask
+                    )
+                    loss = (
+                        policy_loss
+                        - train_cfg.entropy_coef * entropy
+                        + train_cfg.grpo_kl_coef * kl_loss
+                    )
+                    (loss / grad_accum).backward()
+                    if (mb_idx_num + 1) % grad_accum == 0 or (mb_idx_num + 1) == mb_count:
+                        nn.utils.clip_grad_norm_(actor_params, max_norm=1.0)
+                        optimizer.step()
+                        optimizer.zero_grad()
+
+                    p_losses.append(float(policy_loss.item()))
+                    kl_losses.append(float(kl_loss.item()))
+
+        scheduler.step()
+        val_reward = _evaluate_greedy_policy_reward(model, sim_cfg, device, val_seeds)
+        history["policy_loss"].append(float(np.mean(p_losses)) if p_losses else 0.0)
+        history["kl_loss"].append(float(np.mean(kl_losses)) if kl_losses else 0.0)
+        history["best_minus_greedy"].append(float(np.mean(bmg_list)) if bmg_list else 0.0)
+        history["mean_group_std"].append(float(np.mean(std_list)) if std_list else 0.0)
+        history["val_reward"].append(val_reward)
+        if val_reward >= best_val_reward:
+            best_val_reward = val_reward
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+        if (it + 1) % log_every == 0 or it == n_iters - 1:
+            print(
+                f"  GRPO iter {it+1}/{n_iters} | states={len(grpo_states)} "
+                f"| best-greedy={history['best_minus_greedy'][-1]:+.2f} "
+                f"| kl={history['kl_loss'][-1]:.4f} | val_reward={val_reward:.2f} (best={best_val_reward:.2f})",
                 flush=True,
             )
 
@@ -969,7 +1324,7 @@ def train_imitation_streaming(
     dp_model = _maybe_dp(model, device, use_dp=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_cfg.bc_lr, weight_decay=1e-4)
     total_steps = max(1, train_cfg.bc_stream_steps)
-    grad_accum = 2
+    grad_accum = max(1, train_cfg.bc_grad_accum)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, (total_steps + grad_accum - 1) // grad_accum)
     )
@@ -1144,44 +1499,65 @@ def collect_q_critic_dataset_parallel(
             obs, _, done, _ = env.step(adj, strict=True)
             if done:
                 break
-        episode_specs.append((sim_cfg, ep_seed, step_scores, train_cfg.gamma))
+        episode_specs.append((sim_cfg, ep_seed, step_scores, train_cfg.gamma, train_cfg.milp_time_limit))
 
-    # Step 2: Evaluate 7 candidate actions (incl. MILP oracle) per step in parallel across CPU workers
+    # Step 2+3: Stream candidate-episode evaluation with bounded inflight futures so Stage 3a stays low-RAM
+    from concurrent.futures import FIRST_COMPLETED, wait
     import multiprocessing as mp
-    raw_records: List[Dict[str, np.ndarray]] = []
-    with ProcessPoolExecutor(max_workers=max(1, num_workers), mp_context=mp.get_context("spawn")) as pool:
-        for ep_recs in pool.map(_worker_q_episode_candidates, episode_specs):
-            raw_records.extend(ep_recs)
 
-    # Step 3: Batch V(next_obs_k) on GPU (with DataParallel if available)
     dp_v = _maybe_dp(v_model, device, use_dp=True)
     dp_v.eval()
     q_dataset: List[Dict[str, np.ndarray]] = []
+    max_inflight = max(1, min(num_workers, 4))
 
-    with torch.no_grad():
-        for rec in raw_records:
-            if bool(rec["is_last"]):
-                v_next = np.zeros(len(rec["rewards_k"]), dtype=np.float32)
-            else:
-                nt_n = torch.from_numpy(rec["next_nt"]).long().to(device)
-                nf_n = torch.from_numpy(rec["next_nf"]).float().to(device)
-                ef_n = torch.from_numpy(rec["next_ef"].astype(np.float32)).float().to(device)
-                mk_n = torch.from_numpy(rec["next_mk"].astype(np.float32)).float().to(device)
-                _, _, v_next_t = dp_v(nt_n, nf_n, ef_n, mk_n)
-                v_next = v_next_t.cpu().numpy()
+    def _score_and_append(ep_recs: List[Dict[str, np.ndarray]]) -> None:
+        with torch.no_grad():
+            for rec in ep_recs:
+                if bool(rec["is_last"]):
+                    v_next = np.zeros(len(rec["rewards_k"]), dtype=np.float32)
+                else:
+                    nt_n = torch.from_numpy(rec["next_nt"]).long().to(device)
+                    nf_n = torch.from_numpy(rec["next_nf"]).float().to(device)
+                    ef_n = torch.from_numpy(rec["next_ef"].astype(np.float32)).float().to(device)
+                    mk_n = torch.from_numpy(rec["next_mk"].astype(np.float32)).float().to(device)
+                    v_chunks = []
+                    for cs in range(0, nt_n.shape[0], 2):
+                        ce = min(cs + 2, nt_n.shape[0])
+                        _, _, v_c = dp_v(nt_n[cs:ce], nf_n[cs:ce], ef_n[cs:ce], mk_n[cs:ce])
+                        v_chunks.append(v_c)
+                    v_next = torch.cat(v_chunks, dim=0).cpu().numpy()
 
-            q_targets = (rec["rewards_k"] + train_cfg.gamma * v_next).astype(np.float32)
-            q_dataset.append(
-                {
-                    "node_types": rec["node_types"],
-                    "node_features": rec["node_features"],
-                    "edge_features": rec["edge_features"],
-                    "mask": rec["mask"],
-                    "max_ports": rec["max_ports"],
-                    "actions": rec["actions"],
-                    "q_targets": q_targets,
-                }
-            )
+                q_targets = (rec["rewards_k"] + train_cfg.gamma * v_next).astype(np.float32)
+                q_dataset.append(
+                    {
+                        "node_types": rec["node_types"],
+                        "node_features": rec["node_features"],
+                        "edge_features": rec["edge_features"],
+                        "mask": rec["mask"],
+                        "max_ports": rec["max_ports"],
+                        "actions": rec["actions"],
+                        "q_targets": q_targets,
+                    }
+                )
+
+    spec_iter = iter(episode_specs)
+    with ProcessPoolExecutor(max_workers=max_inflight, mp_context=mp.get_context("spawn")) as pool:
+        inflight = set()
+        for _ in range(max_inflight):
+            spec = next(spec_iter, None)
+            if spec is None:
+                break
+            inflight.add(pool.submit(_worker_q_episode_candidates, spec))
+
+        while inflight:
+            done_futs, inflight = wait(inflight, return_when=FIRST_COMPLETED)
+            for fut in done_futs:
+                ep_recs = fut.result()
+                _score_and_append(ep_recs)
+                del ep_recs
+                spec = next(spec_iter, None)
+                if spec is not None:
+                    inflight.add(pool.submit(_worker_q_episode_candidates, spec))
 
     return q_dataset
 
@@ -1232,8 +1608,11 @@ def train_q_critic_steps(
 
     total_steps = max(1, train_cfg.q_train_steps)
     optimizer = torch.optim.AdamW(q_model.parameters(), lr=train_cfg.q_lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
-    states_per_batch = 2
+    grad_accum = max(1, train_cfg.q_grad_accum)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, (total_steps + grad_accum - 1) // grad_accum)
+    )
+    states_per_batch = max(1, train_cfg.q_states_per_batch)
     eval_every = max(50, total_steps // 15)
 
     history: Dict[str, List[float]] = {"train_loss": [], "val_rmse": [], "val_rank_acc": []}
@@ -1241,6 +1620,7 @@ def train_q_critic_steps(
     best_state = {k: v.detach().cpu().clone() for k, v in q_model.state_dict().items()}
     run_losses: List[float] = []
 
+    optimizer.zero_grad()
     for step in range(1, total_steps + 1):
         dp_q.train()
         idx = rng.integers(0, len(train_states), size=states_per_batch)
@@ -1264,12 +1644,13 @@ def train_q_critic_steps(
         rank_loss = torch.stack(rank_losses).mean() if rank_losses else q_pred.sum() * 0.0
         loss = val_loss + train_cfg.q_rank_weight * rank_loss
 
-        optimizer.zero_grad()
-        loss.backward()
-        nn.utils.clip_grad_norm_(q_model.parameters(), max_norm=1.0)
-        optimizer.step()
-        scheduler.step()
+        (loss / grad_accum).backward()
         run_losses.append(float(loss.item()))
+        if step % grad_accum == 0 or step == total_steps:
+            nn.utils.clip_grad_norm_(q_model.parameters(), max_norm=1.0)
+            optimizer.step()
+            optimizer.zero_grad()
+            scheduler.step()
 
         if step % eval_every == 0 or step == total_steps:
             dp_q.eval()
